@@ -6,14 +6,23 @@
 <meta content="width=device-width, initial-scale=1.0, user-scalable=yes" name="viewport"/>
 <title>TRG Portal</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js">
+
+
+
 </script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js">
+
+
 
 </script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js">
 
+
+
 </script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js">
+
+
 
 </script>
 <style>
@@ -4297,7 +4306,7 @@ table:has(#admin-quiz-history-body) th:nth-child(12){width:170px!important;min-w
 <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
         import { getFirestore, collection, getDocs, doc, setDoc, deleteDoc, getDoc, updateDoc, query, orderBy, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
-        import { getAuth, signInWithEmailAndPassword, sendPasswordResetEmail, signOut, updatePassword, reauthenticateWithCredential, EmailAuthProvider } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+        import { getAuth, signInWithEmailAndPassword, sendPasswordResetEmail, signOut, updatePassword, reauthenticateWithCredential, EmailAuthProvider, setPersistence, browserLocalPersistence, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
 
         const firebaseConfig = {
             apiKey: "AIzaSyCmhHQHFuHfjDFHRdNd13eTfrT6kHC-dks",
@@ -4359,6 +4368,8 @@ table:has(#admin-quiz-history-body) th:nth-child(12){width:170px!important;min-w
         let unreadCounts = {};
         let selectedLoginRole = 'teacher';
         let isViewer = false;
+        let adminLoginFlowActive = false;
+        let adminSessionRestoreStarted = false;
         let currentViewerId = null;
         let currentViewerName = '';
         let observerCurrentPage = 1;
@@ -9261,14 +9272,16 @@ window.moveToPassoutById = async function(studentId) {
         showLoading('Verifying...');
         try {
             if (role === 'teacher') {
+                adminLoginFlowActive = true;
                 const email = String(document.getElementById('login-admin-email').value || '').trim().toLowerCase();
-                if (!email) { hideLoading(); showToast('Please enter Admin email', true); return; }
+                if (!email) { adminLoginFlowActive = false; hideLoading(); showToast('Please enter Admin email', true); return; }
                 // Stage 1: authenticate against Firebase Authentication.
                 // Give the network request a visible stage and a hard timeout.
                 showLoading('Connecting to Firebase Authentication...');
                 let authTimer;
                 let credential;
                 try {
+                    await setPersistence(auth, browserLocalPersistence);
                     credential = await Promise.race([
                         signInWithEmailAndPassword(auth, email, pass),
                         new Promise((_, reject) => { authTimer = setTimeout(() => reject(new Error('Firebase sign-in timed out after 20 seconds. Check internet connection, Firebase Auth domain settings, and try again.')), 20000); })
@@ -9286,16 +9299,21 @@ window.moveToPassoutById = async function(studentId) {
                     ]);
                 } catch (verifyError) {
                     await signOut(auth).catch(() => {});
+                    adminLoginFlowActive = false;
                     hideLoading();
                     showToast('❌ Admin verification failed: ' + (verifyError.message || 'Could not read config/admin.'), true);
                     return;
                 }
                 if (!configuredEmail || configuredEmail !== signedInEmail) {
                     await signOut(auth).catch(() => {});
+                    adminLoginFlowActive = false;
                     hideLoading();
                     showToast('This Firebase account is not the registered TRG Admin account.', true);
                     return;
                 }
+
+                // Save a browser-local marker only after Firebase and the configured Admin email both verify.
+                try { sessionStorage.setItem('trgAdminSession', '1'); } catch (e) { console.warn('Session marker unavailable:', e); }
 
                 // Stage 3: establish the Admin session. UID metadata is best-effort;
                 // it must not keep a valid Firebase login stuck on the verification screen.
@@ -9318,6 +9336,7 @@ window.moveToPassoutById = async function(studentId) {
                 // Load dashboard collections after showing the authenticated Admin page.
                 Promise.allSettled([loadTrainees(false), loadBooks(), loadPassoutStudents(), loadNotices(), loadFeeVouchers(), loadViewers(), loadLicenses()])
                     .then(results => {
+                        adminLoginFlowActive = false;
                         renderAdminTable();
                         updateDashboard();
                         const failed = results.filter(x => x.status === 'rejected');
@@ -9368,6 +9387,7 @@ window.moveToPassoutById = async function(studentId) {
                 } else showToast('❌ Incorrect Student Password! Please try again.', true);
             }
         } catch (error) {
+            adminLoginFlowActive = false;
             console.error('Login error:', error);
             hideLoading();
             const code = error && error.code ? error.code : '';
@@ -12792,6 +12812,8 @@ input:focus,select:focus,textarea:focus{
         // ===== LOGOUT =====
         // ============================================================
         window.logout = async function() {
+            try { sessionStorage.removeItem('trgAdminSession'); } catch (e) {}
+            adminSessionRestoreStarted = false;
             try { if (auth.currentUser) await signOut(auth); } catch (e) { console.error('Firebase sign-out error:', e); }
             document.getElementById('login-pass').value = '';
             const adminEmailInput = document.getElementById('login-admin-email');
@@ -12812,6 +12834,43 @@ input:focus,select:focus,textarea:focus{
             closePopup('license-popup');
             showToast('Logged out successfully', false);
         };
+
+        // Restore only a previously verified TRG Admin session after page refresh.
+        // Observer and Student login flows are intentionally not auto-restored here.
+        onAuthStateChanged(auth, async (user) => {
+            if (!user || adminLoginFlowActive || adminSessionRestoreStarted) return;
+            let hasAdminMarker = false;
+            try { hasAdminMarker = sessionStorage.getItem('trgAdminSession') === '1'; } catch (e) {}
+            if (!hasAdminMarker) return;
+            adminSessionRestoreStarted = true;
+            try {
+                const signedInEmail = String(user.email || '').trim().toLowerCase();
+                const configuredEmail = await getConfiguredAdminEmail();
+                if (!configuredEmail || configuredEmail !== signedInEmail) {
+                    try { sessionStorage.removeItem('trgAdminSession'); } catch (e) {}
+                    await signOut(auth);
+                    showPage('page-login');
+                    return;
+                }
+                currentUserRole = 'teacher';
+                isViewer = false;
+                showPage('page-admin');
+                showToast('Admin session restored.', false);
+                setTimeout(() => updateChatBadgeCount(), 300);
+                const results = await Promise.allSettled([loadTrainees(false), loadBooks(), loadPassoutStudents(), loadNotices(), loadFeeVouchers(), loadViewers(), loadLicenses()]);
+                renderAdminTable();
+                updateDashboard();
+                if (results.some(x => x.status === 'rejected')) {
+                    showToast('Admin session restored, but some dashboard data could not load. Check Firebase access and internet.', true);
+                }
+            } catch (e) {
+                console.error('Admin session restore failed:', e);
+                try { sessionStorage.removeItem('trgAdminSession'); } catch (ignore) {}
+                await signOut(auth).catch(() => {});
+                showPage('page-login');
+                showToast('Could not restore Admin session. Please sign in again.', true);
+            }
+        });
 
         function keepSessionAlive() {}
         document.addEventListener('click', keepSessionAlive);
